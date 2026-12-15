@@ -27,13 +27,13 @@
  *  - Brightness is 0-100 on both sides (Hubitat level, Cync
  *    brightness), so level maps 1:1. Level 0 is sent as power off.
  *  - Color temperature: Cync uses a 1-100 scale where 1 is the most
- *    blue/cool and 100 the most orange/warm (OpenCync docstring;
- *    OPEN QUESTION review B1: Home Assistant maps it the opposite
- *    way. Left as-is pending live verification, do not flip yet).
- *    It is mapped linearly
- *    onto 7000K..2000K (the Dynamic Effects Neon strip's rated
- *    range). This is an approximation; the strip's actual output at
- *    a given Kelvin value has not been measured.
+ *    orange/warm and 100 the most blue/cool (verified live
+ *    2026-12-15: cool white set in the Cync app reported byte ~99;
+ *    Home Assistant maps it this way, OpenCync's docstring is
+ *    backwards). It is mapped linearly onto 2000K..7000K (the
+ *    Dynamic Effects Neon strip's rated range). This is an
+ *    approximation; the strip's actual output at a given Kelvin
+ *    value has not been measured.
  *  - Hubitat hue/saturation are 0-100; Cync takes raw RGB 0-255.
  *    Conversions happen here so the parent only speaks Cync units.
  *  - The device reports a color-mode byte: 1-100 means color
@@ -65,14 +65,16 @@
  *                                     unchanged pending live
  *                                     verification (review B1).
  *    2026-12-15  Jeff Lupien  1.2.0  Version bump with parent gate removal.
+ *    2026-12-15  Jeff Lupien  1.2.1  Kelvin mapping flipped: Cync 1 =
+ *                                     warm, 100 = cool (verified live).
  */
 
 import groovy.transform.Field
 
-@Field static final String VERSION = "1.2.0"
+@Field static final String VERSION = "1.2.1"
 // Kelvin endpoints for the Cync 1-100 color-temp scale.
-@Field static final Integer KELVIN_COOL = 7000  // Cync 1, most blue
-@Field static final Integer KELVIN_WARM = 2000  // Cync 100, most orange
+@Field static final Integer KELVIN_COOL = 7000  // Cync 100, most blue
+@Field static final Integer KELVIN_WARM = 2000  // Cync 1, most orange
 
 metadata {
     definition(
@@ -388,14 +390,14 @@ def refresh() {
 // ========== Conversions ==========
 
 private int kelvinToCyncTemp(int kelvin) {
-    // 7000K -> 1 (most blue), 2000K -> 100 (most orange), linear.
-    double frac = (KELVIN_COOL - kelvin) / (double) (KELVIN_COOL - KELVIN_WARM)
+    // 2000K -> 1 (most orange), 7000K -> 100 (most blue), linear.
+    double frac = (kelvin - KELVIN_WARM) / (double) (KELVIN_COOL - KELVIN_WARM)
     return clampInt(1 + (int) Math.round(frac * 99.0d), 1, 100)
 }
 
 private int cyncTempToKelvin(int cyncTemp) {
     double frac = (clampInt(cyncTemp, 1, 100) - 1) / 99.0d
-    return (int) Math.round(KELVIN_COOL - frac * (KELVIN_COOL - KELVIN_WARM))
+    return (int) Math.round(KELVIN_WARM + frac * (KELVIN_COOL - KELVIN_WARM))
 }
 
 /** RGB 0-255 -> [hue 0-100, saturation 0-100, value 0-100]. */

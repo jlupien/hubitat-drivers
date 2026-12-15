@@ -114,6 +114,8 @@
  *    2026-12-15  Jeff Lupien  1.2.0  Removed the allowControlCommands
  *                                     read-only gate; commands always
  *                                     send once logged in.
+ *    2026-12-15  Jeff Lupien  1.2.1  Kelvin direction verified live;
+ *                                     mapping flipped in child driver.
  */
 
 import groovy.json.JsonOutput
@@ -121,7 +123,7 @@ import groovy.json.JsonSlurper
 import groovy.transform.Field
 import java.security.MessageDigest
 
-@Field static final String VERSION = "1.2.0"
+@Field static final String VERSION = "1.2.1"
 @Field static final String REST_BASE = "https://api.gelighting.com"
 @Field static final String GE_CORP_ID = "1007d2ad150c4000"
 @Field static final String TCP_HOST = "cm-sec.gelighting.com"
@@ -1368,11 +1370,10 @@ private List<Integer> brightnessInner(Map dev, int brightness) {
 }
 
 private List<Integer> colorTempInner(Map dev, int cyncTemp) {
-    // Cync scale 1 (most blue/cool) to 100 (most orange/warm) per
-    // OpenCync's docstring. OPEN QUESTION (review B1): Home
-    // Assistant maps the scale the opposite way (1 = warm). Mapping
-    // left as-is pending live read-only verification against a known
-    // preset in the Cync app; do not flip without that check.
+    // Cync scale 1 (most orange/warm) to 100 (most blue/cool),
+    // verified live 2026-12-15 against a cool-white preset set in
+    // the Cync app (reported byte ~99). OpenCync's docstring has
+    // this backwards; Home Assistant has it right.
     List<Integer> cmd = [0x00]
     cmd.addAll(le16(dev.isolatedMeshId as int))
     cmd.addAll([CMD_SET_COLOR, 0x11, 0x02, 0x05, clamp(cyncTemp, 1, 100)])

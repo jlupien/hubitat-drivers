@@ -44,15 +44,15 @@ Alexa Cync skill uses a different path and coexists fine.
   Cync app (and Alexa, if the skill stays linked).
 - Plugs, switches, and fans are discovered and can route mesh
   commands, but get no child device.
-- Color temperature maps Cync's 1-100 scale (1 = most blue/cool,
-  100 = most orange/warm) linearly onto 7000K-2000K, the Neon
-  strip's rated range. It is an approximation, not a measurement.
+- Color temperature maps Cync's 1-100 scale (1 = most orange/warm,
+  100 = most blue/cool, verified live against the Cync app)
+  linearly onto 2000K-7000K, the Neon strip's rated range. It is an
+  approximation, not a measurement.
 - Fade durations (`setLevel`/`setColorTemperature` duration args)
   are accepted and ignored; the protocol has no fade parameter here.
 - While the socket is down, the latest command per device is
-  queued and replayed on reconnect if it is under 2 minutes old
-  Older
-  commands are dropped and logged. Rules that must not miss should
+  queued and replayed on reconnect if it is under 2 minutes old.
+  Older commands are dropped and logged. Rules that must not miss should
   still check state afterward.
 - Level/color commands go through the combo packet (power +
   brightness + color in one), preserving attributes the caller did
@@ -61,10 +61,6 @@ Alexa Cync skill uses a different path and coexists fine.
 - Child `online` is `online`/`offline` from device reports, or
   `unknown` when the parent cannot currently reach the cloud; the
   switch attribute keeps its last confirmed value in that case.
-- Color temperature direction is an open question: this driver
-  follows OpenCync's documentation (1 = cool); Home Assistant maps
-  the scale the opposite way. Verify against a
-  known preset in the Cync app before trusting absolute Kelvin.
 
 ## Installation
 
