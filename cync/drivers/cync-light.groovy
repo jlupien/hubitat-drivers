@@ -47,7 +47,7 @@
  *  so dashboards/rules react immediately; the parent then queries
  *  status and any pushed update overwrites the optimistic values
  *  with what the device actually reports. When the parent refuses a
- *  command (read-only gate off, socket down), nothing changes here.
+ *  command (e.g. socket down), nothing changes here.
  *
  *  Change history:
  *    2026-12-14  Jeff Lupien  1.0.0  Initial release.
@@ -64,11 +64,12 @@
  *                                     emission. Kelvin mapping
  *                                     unchanged pending live
  *                                     verification (review B1).
+ *    2026-12-15  Jeff Lupien  1.2.0  Version bump with parent gate removal.
  */
 
 import groovy.transform.Field
 
-@Field static final String VERSION = "1.1.0"
+@Field static final String VERSION = "1.2.0"
 // Kelvin endpoints for the Cync 1-100 color-temp scale.
 @Field static final Integer KELVIN_COOL = 7000  // Cync 1, most blue
 @Field static final Integer KELVIN_WARM = 2000  // Cync 100, most orange
@@ -372,7 +373,7 @@ def setSaturation(BigDecimal saturation) {
 }
 
 def refresh() {
-    // Status query is read-only; the parent always allows it.
+    // Status query via parent.
     // B23: when the socket is down, parent.childRefresh() kicks a
     // reconnect instead of the query silently going nowhere.
     if (parent != null) {

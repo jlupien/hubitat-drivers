@@ -36,18 +36,6 @@ Assistant's Cync integration (or a second copy of this driver) on the
 same account; they will kick each other off in a reconnect loop. The
 Alexa Cync skill uses a different path and coexists fine.
 
-## Read-only by default (important)
-
-`allowControlCommands` in the parent preferences defaults **off**.
-With it off, the driver logs in, discovers, probes, pings, and reads
-status, but refuses every power/brightness/color/combo packet before
-it reaches the socket. Brightness and color commands can turn a
-light on, so they are gated exactly like power.
-
-This lets you install, log in, and verify state reporting without
-any risk of changing a light. Turn the preference on when you are
-ready for Hubitat to actually control the lights.
-
 ## Scope
 
 - Lights only: on/off, level, color temperature, RGB, state
@@ -63,7 +51,7 @@ ready for Hubitat to actually control the lights.
   are accepted and ignored; the protocol has no fade parameter here.
 - While the socket is down, the latest command per device is
   queued and replayed on reconnect if it is under 2 minutes old
-  (the `allowControlCommands` gate is rechecked at replay). Older
+  Older
   commands are dropped and logged. Rules that must not miss should
   still check state afterward.
 - Level/color commands go through the combo packet (power +
@@ -100,7 +88,7 @@ Don't have HPM? [Install it first](https://community.hubitat.com/t/how-to-instal
 1. Devices -> Add Virtual Device -> type **Cync**, name it e.g.
    "Cync".
 2. Open the parent device, enter the Cync email and password in
-   Preferences, leave `allowControlCommands` **off**, Save.
+   Preferences and Save.
 3. First login usually requires two-factor: `connectionStatus`
    becomes `2fa-required` and a code is emailed. Enter the code in
    the `twoFactorCode` preference and Save. On success the driver
@@ -112,8 +100,6 @@ Don't have HPM? [Install it first](https://community.hubitat.com/t/how-to-instal
    `colorTemperature` or `hue`/`saturation`/`RGB`) reflects the
    light's real current state, with `lastUpdate` advancing roughly
    every 30 seconds.
-5. When ready, turn `allowControlCommands` **on** in the parent
-   preferences and Save to enable control.
 
 ## Troubleshooting
 
@@ -123,7 +109,6 @@ Don't have HPM? [Install it first](https://community.hubitat.com/t/how-to-instal
 - Repeated DISCONNECTs in the log: another client (Home Assistant,
   a second copy of this driver) is using the same Cync account.
   Only one control connection per account is allowed.
-- Commands logged as `BLOCKED`: `allowControlCommands` is off.
 - Child state stale: check the parent's `connectionStatus`. A
   single reconnect after a network blip is normal; the driver
   recovers on its own, including after a hub reboot.

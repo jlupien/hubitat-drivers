@@ -58,14 +58,6 @@
  *    and are never logged. Tokens and the authorize string are kept in
  *    state (needed across executions) and are never logged either; the
  *    login packet hex is never logged for the same reason.
- *  - Control commands are gated behind the allowControlCommands
- *    preference, which defaults OFF. With it off, the driver is
- *    read-only: login, discovery, probe, ping, and status queries
- *    still run, but power/brightness/color/combo packets are refused
- *    before they reach the socket, so installation and state
- *    verification cannot change a light. Brightness and color
- *    commands can turn a light on, so they are gated exactly like
- *    power.
  *  - v1 scope: lights only (on/off, level, color temperature, RGB,
  *    state feedback). No light shows, music sync, or segment control;
  *    those stay in the Cync app. Plugs/switches/fans are discovered
@@ -119,6 +111,9 @@
  *                                     messages logged). Kelvin
  *                                     mapping unchanged pending
  *                                     live verification (B1).
+ *    2026-12-15  Jeff Lupien  1.2.0  Removed the allowControlCommands
+ *                                     read-only gate; commands always
+ *                                     send once logged in.
  */
 
 import groovy.json.JsonOutput
@@ -126,7 +121,7 @@ import groovy.json.JsonSlurper
 import groovy.transform.Field
 import java.security.MessageDigest
 
-@Field static final String VERSION = "1.1.0"
+@Field static final String VERSION = "1.2.0"
 @Field static final String REST_BASE = "https://api.gelighting.com"
 @Field static final String GE_CORP_ID = "1007d2ad150c4000"
 @Field static final String TCP_HOST = "cm-sec.gelighting.com"
@@ -249,9 +244,6 @@ metadata {
         input name: "userName", type: "text", title: "Cync email", required: true
         input name: "password", type: "password", title: "Cync password", required: true
         input name: "twoFactorCode", type: "password", title: "Two-factor code (emailed at first login; leave blank until asked)", required: false
-        input name: "allowControlCommands", type: "bool", title: "Allow control commands (power / brightness / color)",
-            defaultValue: false,
-            description: "OFF (default) = read-only: login, discovery, and status only; no command that can change or turn on a light is sent. Turn this on only when you are ready for Hubitat to actually control the lights."
         input name: "enableDebugLogging", type: "bool", title: "Enable Debug Logging", defaultValue: false
         input name: "enableInfoLogging", type: "bool", title: "Enable Description Text (Info) Logging", defaultValue: true
         input name: "enableWarnLogging", type: "bool", title: "Enable Warning Logging", defaultValue: true
@@ -330,7 +322,7 @@ def updated() {
         return
     }
     // Only drop cached tokens when the credentials actually changed.
-    // Saving an unrelated preference (logging, the command gate) must
+    // Saving an unrelated preference (e.g. logging) must
     // not force a re-login, which could trigger another 2FA email.
     // B5: a null stored hash with tokens in hand also counts as a
     // change (tokens from an unknown credential set), and cleanup
@@ -1244,8 +1236,7 @@ def heartbeat() {
 }
 
 /**
- * 30 s status poll chain. Status queries are read-only and always
- * allowed, including when allowControlCommands is off.
+ * 30 s status poll chain.
  */
 def statusPoll() {
     if (!settings.userName || !settings.password) {
@@ -1573,17 +1564,12 @@ private boolean canProxy(Map dev) {
  *   [type: "combo", isOn: bool, level: 0-100,
  *    cyncTemp: 1-100 (optional), rgb: [r,g,b] (optional)]
  * Returns true only when the packet was handed to the socket.
- * Refused outright while allowControlCommands is off.
  */
 boolean sendLightCommand(String deviceKey, Map cmd) {
     Map devices = (state.devices ?: [:]) as Map
     Map dev = devices[deviceKey] as Map
     if (dev == null) {
         errorLog("sendLightCommand: unknown device key ${deviceKey}")
-        return false
-    }
-    if (settings.allowControlCommands != true) {
-        warnLog("sendLightCommand: BLOCKED ${cmd.type} for '${dev.name}' - allowControlCommands is off (read-only mode)")
         return false
     }
     if (!dev.isLight) {
@@ -1593,7 +1579,7 @@ boolean sendLightCommand(String deviceKey, Map cmd) {
     }
     if (!state.loginAcked) {
         // B15: queue the latest command per device for replay on
-        // login ack (gate rechecked then). Immediate connect only
+        // login ack. Immediate connect only
         // when backoff allows; never jump a pending timer.
         Map queue = (state.pendingCommands ?: [:]) as Map
         queue[deviceKey] = [cmd: cmd, queuedAt: now()]
@@ -1694,8 +1680,6 @@ private def replayQueuedCommands() {
             warnLog("replayQueuedCommands: dropping queued command for unknown device ${key}")
         } else if (age > QUEUED_COMMAND_MAX_AGE_MS) {
             warnLog("replayQueuedCommands: dropping stale queued ${entry.cmd.type} for '${dev.name}' (${(age / 1000L) as long}s old)")
-        } else if (settings.allowControlCommands != true) {
-            warnLog("replayQueuedCommands: BLOCKED queued ${entry.cmd.type} for '${dev.name}' - allowControlCommands is off")
         } else {
             infoLog("replayQueuedCommands: replaying queued ${entry.cmd.type} for '${dev.name}'")
             dispatchLightCommand(dev, entry.cmd as Map)
