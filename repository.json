@@ -60,6 +60,20 @@
       ],
       "location": "https://raw.githubusercontent.com/jlupien/hubitat-drivers/master/mitsubishi-comfort/packageManifest.json",
       "description": "Control Mitsubishi mini-splits through the Comfort app's Kumo Cloud v3 API"
+    },
+    {
+      "name": "Cync",
+      "category": "Integrations",
+      "tags": [
+        "Cync",
+        "GE",
+        "GE Lighting",
+        "Light",
+        "Neon",
+        "RGBW"
+      ],
+      "location": "https://raw.githubusercontent.com/jlupien/hubitat-drivers/master/cync/packageManifest.json",
+      "description": "Control GE Cync Wi-Fi lights through the Cync cloud"
     }
   ]
 }
