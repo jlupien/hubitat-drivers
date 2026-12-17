@@ -74,6 +74,19 @@
       ],
       "location": "https://raw.githubusercontent.com/jlupien/hubitat-drivers/master/cync/packageManifest.json",
       "description": "Control GE Cync Wi-Fi lights through the Cync cloud"
+    },
+    {
+      "name": "Superior Plus Propane",
+      "category": "Integrations",
+      "tags": [
+        "Superior Plus Propane",
+        "Propane",
+        "Tank",
+        "Fuel",
+        "Heating"
+      ],
+      "location": "https://raw.githubusercontent.com/jlupien/hubitat-drivers/master/superior-plus-propane/packageManifest.json",
+      "description": "Propane tank level, gallons, price, and delivery status from the Superior Plus Propane US portal"
     }
   ]
 }

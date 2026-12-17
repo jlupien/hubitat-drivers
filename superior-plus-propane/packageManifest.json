@@ -1,0 +1,19 @@
+{
+  "author": "Jeff Lupien",
+  "dateReleased": "2026-12-17",
+  "documentationLink": "https://github.com/jlupien/hubitat-drivers/tree/master/superior-plus-propane#readme",
+  "drivers": [
+    {
+      "id": "0002352c-4fd1-43a5-a1d6-3527e09333fa",
+      "location": "https://raw.githubusercontent.com/jlupien/hubitat-drivers/master/superior-plus-propane/drivers/superior-plus-propane.groovy",
+      "name": "Superior Plus Propane",
+      "namespace": "jlupien",
+      "required": true
+    }
+  ],
+  "licenseFile": "https://raw.githubusercontent.com/jlupien/hubitat-drivers/master/superior-plus-propane/LICENSE",
+  "minimumHEVersion": "2.3.0",
+  "packageName": "Superior Plus Propane",
+  "releaseNotes": "v1.1.1: Add Sensor capability so the device appears in capability-based selectors (e.g. Activity Viewer).\n\nv1.1.0: Add daysSinceDelivery attribute for Rule Machine low-tank alerts.\n\nv1.0.3: Clear lastError to \"none\" on successful poll.\n\nv1.0.2: Pass followRedirects: false so Hubitat does not swallow the login redirect and its auth cookie.\n\nv1.0.1: Strip \"name: value\" header prefixes Hubitat adds to Location/Set-Cookie values.\n\nv1.0.0: Initial release. Twice-daily portal poll (6:07 AM/PM) publishing level, gallons, capacity, reading date/age, price, and delivery status as device attributes, force-sending events each poll for event-logger history. Portal flow ported from the Home Assistant Superior Plus Propane integration (MIT). Verified live against a monitored 3x120 gal account.",
+  "version": "1.1.1"
+}
