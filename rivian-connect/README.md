@@ -230,9 +230,9 @@ The app will create a child device for each selected vehicle and automatically c
 
 | Attribute | Type | Description |
 |-----------|------|-------------|
-| `websocketStatus` | string | connected, disconnected, connecting |
-| `lastUpdate` | string | Human-readable timestamp |
-| `lastDataReceivedAt` | number | Epoch ms (for Rule Machine) |
+| `websocketStatus` | string | connected, disconnected (brief reconnects not reported) |
+| `lastUpdate` | string | Human-readable timestamp (throttled to 5 min) |
+| `lastDataReceivedAt` | number | Epoch ms (for Rule Machine, throttled to 5 min) |
 | `minutesSinceLastData` | number | Minutes since last update |
 
 ## Driver Preferences
@@ -294,7 +294,10 @@ Action: Send notification "Check front left tire pressure"
 ## Troubleshooting
 
 ### WebSocket disconnects every ~3 minutes
-This is normal. Rivian's server closes idle connections after ~180 seconds. The driver automatically reconnects within 2 seconds and resubscribes.
+Rivian's server closes the WebSocket after ~176 seconds no matter what the client does (verified 2026-12-18 across ping frames on/off, GraphQL ping keepalive, Android vs iOS client identity in `connection_init`, and auth headers present vs stripped from the handshake; the driver now matches the Home Assistant client's handshake and `connection_init` exactly). There is also a ~90-second idle timeout, so the driver sends a GraphQL ping every 30 seconds and resubscribes (same ID) only after ~55 seconds of silence. The ~3-minute reconnect cycle is therefore expected and invisible: `websocketStatus` only reports `disconnected` if the socket stays down for 60 seconds, and the routine cycle logs at debug level. Earlier versions completed and recreated the subscription every minute, which masked the idle timeout and flapped `websocketStatus` through disconnected/connecting/connected every cycle.
+
+### Event volume
+Bookkeeping attributes (`lastUpdate`, `lastDataReceivedAt`, `lastLocationUpdate`) are throttled to one event per 5 minutes instead of one per message. Latitude/longitude keep full precision but only emit after the vehicle moves 25 m from the last emitted position (or after 5 minutes if it changed at all); presence still uses every raw fix. `batteryCapacity` is rounded to 0.1 kWh and `bearing` to whole degrees, only while moving.
 
 ### Attributes not updating
 1. Check `websocketStatus` - should show "connected"

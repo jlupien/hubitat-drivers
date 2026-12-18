@@ -21,10 +21,16 @@ import groovy.json.JsonSlurper
 import groovy.json.JsonOutput
 import groovy.transform.Field
 
-@Field static final String VERSION = "1.1.4"
+@Field static final String VERSION = "1.2.0"
 @Field static final String WEBSOCKET_URL = "wss://api.rivian.com/gql-consumer-subscriptions/graphql"
 @Field static final Integer RECONNECT_DELAY_MAX = 3600 // 1 hour max
 @Field static final Integer STALE_CONNECTION_MINUTES = 10 // No messages (incl. keep-alives) for this long = dead connection
+// Event-volume controls (v1.2.0): bookkeeping attributes are throttled, not
+// dropped, so dashboards/rules still see them, just not on every message.
+@Field static final Long TIMESTAMP_EVENT_THROTTLE_MS = 5 * 60 * 1000 // lastUpdate/lastDataReceivedAt/lastLocationUpdate
+@Field static final Integer WS_DISCONNECT_GRACE_SECONDS = 60 // websocketStatus=disconnected only if still down after this
+@Field static final Integer LOCATION_EMIT_THRESHOLD_METERS = 25 // lat/long events only after moving this far (full precision kept)
+@Field static final Long RESUBSCRIBE_AFTER_SILENCE_MS = 55 * 1000 // HA-style: resubscribe only after this much silence
 
 // Drive mode mapping from API values to friendly names
 @Field static final Map DRIVE_MODE_MAP = [
@@ -140,9 +146,9 @@ metadata {
         attribute "steeringWheelHeat", "string"
 
         // Connection Status
-        attribute "websocketStatus", "string"           // connected, disconnected, connecting
-        attribute "lastUpdate", "string"                // timestamp of last data update (human readable)
-        attribute "lastDataReceivedAt", "number"        // epoch ms of last data - use for Rule Machine
+        attribute "websocketStatus", "string"           // connected, disconnected (brief reconnects are not reported)
+        attribute "lastUpdate", "string"                // timestamp of last data update (human readable, throttled to 5 min)
+        attribute "lastDataReceivedAt", "number"        // epoch ms of last data - use for Rule Machine (throttled to 5 min)
         attribute "minutesSinceLastData", "number"      // minutes since last data received
 
         // Gear Guard
@@ -256,8 +262,16 @@ def initialize() {
 
     state.reconnectDelay = 1
     state.seq = 0
+    state.wsConnected = false
+    state.wsConnecting = false
+    state.connectionAcked = false
 
-    sendEvent(name: "websocketStatus", value: "disconnected")
+    // Only seed the attribute on first install; after that the grace-period
+    // logic owns it, so a driver update doesn't flap it to disconnected.
+    if (device.currentValue("websocketStatus") == null) {
+        sendEvent(name: "websocketStatus", value: "disconnected")
+    }
+    runIn(WS_DISCONNECT_GRACE_SECONDS, "websocketGraceExpired")
 
     // Set lock to "unknown" until we get real data
     if (device.currentValue("lock") == null) {
@@ -299,14 +313,17 @@ def uninstalled() {
 def connectWebSocket() {
     logDebug "connectWebSocket() called"
 
-    // Prevent multiple simultaneous connection attempts
-    def currentStatus = device.currentValue("websocketStatus")
-    if (currentStatus == "connecting") {
+    // Prevent multiple simultaneous connection attempts. Internal state, not
+    // the websocketStatus attribute: the attribute stays "connected" through
+    // brief reconnects (grace period), so it can't guard reconnection.
+    if (state.wsConnecting) {
         logDebug "Already connecting, skipping duplicate connect request"
+        state.reconnectPending = false
         return
     }
-    if (currentStatus == "connected") {
+    if (state.wsConnected) {
         logDebug "Already connected, skipping connect request"
+        state.reconnectPending = false
         return
     }
 
@@ -325,36 +342,54 @@ def connectWebSocket() {
 
     if (!tokens || !tokens.appSessionToken) {
         logError "No authentication tokens available (need appSessionToken)"
-        sendEvent(name: "websocketStatus", value: "disconnected")
+        noteWebSocketDown()
         return
     }
 
     logDebug "Connecting to Rivian WebSocket at ${WEBSOCKET_URL}..."
     state.lastConnectAttempt = now()
-    sendEvent(name: "websocketStatus", value: "connecting")
+    state.wsConnecting = true
 
     try {
+        // Handshake carries only the protocol header, matching the Home
+        // Assistant client; auth goes in connection_init (u-sess).
         def headers = [
-            "a-sess": tokens.appSessionToken ?: "",
-            "u-sess": tokens.userSessionToken ?: "",
-            "csrf-token": tokens.csrfToken ?: "",
-            "User-Agent": "RivianConnect/1.0 Hubitat",
             "Sec-WebSocket-Protocol": "graphql-transport-ws"
         ]
         logDebug "WebSocket headers prepared"
 
         // Hubitat WebSocket: connect(Map options, String url) - Map comes FIRST
-        // pingInterval: 120 = send ping every 2 minutes to keep connection alive
-        // Rivian server appears to timeout connections after ~3 minutes without activity
+        // pingInterval: -1 disables Hubitat's ping frames. The server
+        // closes this socket at ~176s regardless of ping frames, GraphQL
+        // ping keepalive, client identity, or handshake headers (all
+        // verified 2026-12-18); the grace period in noteWebSocketDown
+        // keeps that cycle invisible. GraphQL ping every 30s (see
+        // sendWebSocketPing) covers the separate ~90s idle timeout.
         interfaces.webSocket.connect([
             headers: headers,
-            pingInterval: 120
+            pingInterval: -1
         ], WEBSOCKET_URL)
         logDebug "WebSocket connect() called successfully"
     } catch (e) {
         logError "WebSocket connection failed: ${e.message}"
-        sendEvent(name: "websocketStatus", value: "disconnected")
+        state.wsConnecting = false
+        noteWebSocketDown()
         scheduleReconnect()
+    }
+}
+
+// The socket is down. Don't flap websocketStatus for a brief reconnect:
+// only report "disconnected" if it's still down after the grace period.
+def noteWebSocketDown() {
+    state.wsConnected = false
+    state.connectionAcked = false
+    runIn(WS_DISCONNECT_GRACE_SECONDS, "websocketGraceExpired")
+}
+
+def websocketGraceExpired() {
+    if (!state.wsConnected) {
+        logWarn "WebSocket down for over ${WS_DISCONNECT_GRACE_SECONDS}s - reporting disconnected"
+        sendEvent(name: "websocketStatus", value: "disconnected")
     }
 }
 
@@ -377,6 +412,13 @@ def disconnectWebSocket() {
         logDebug "Error during disconnect: ${e.message}"
     }
 
+    // Intentional disconnects report immediately, no grace period.
+    unschedule("subscriptionHealthCheck")
+    unschedule("sendWebSocketPing")
+    unschedule("websocketGraceExpired")
+    state.wsConnected = false
+    state.wsConnecting = false
+    state.connectionAcked = false
     sendEvent(name: "websocketStatus", value: "disconnected")
 }
 
@@ -396,17 +438,29 @@ def webSocketStatus(String status) {
         // Backoff is reset on connection_ack, not here - the server accepts the socket
         // and then immediately closes it when the session is rejected
         state.connectionAcked = false
+        state.wsConnected = true
+        state.wsConnecting = false
         state.lastWebSocketConnect = now()
         state.lastWsMessage = now()
+        unschedule("websocketGraceExpired")
         sendEvent(name: "websocketStatus", value: "connected")
 
         // Send connection init
         sendWebSocketInit()
 
     } else if (status.contains("closing")) {
-        // Stop periodic resubscription and clear subscription ID
-        unschedule("sendVehicleSubscription")
+        // Closing callback for the old socket can arrive as a new connect
+        // starts (initialize/deploy). Ignore it entirely so it doesn't clear
+        // the new connection's state or schedules.
+        if ((now() - (state.lastConnectAttempt ?: 0)) < 10000 && state.wsConnecting) {
+            logDebug "Old WebSocket closing as new connection starts - ignoring"
+            return
+        }
+        // Stop the subscription health check and clear subscription ID
+        unschedule("subscriptionHealthCheck")
+        unschedule("sendWebSocketPing")
         state.subscriptionId = null  // Clear so we don't try to complete non-existent subscription on reconnect
+        state.wsConnecting = false
 
         // Diagnostic logging for disconnect debugging
         def connectTime = state.lastWebSocketConnect ?: 0
@@ -414,20 +468,22 @@ def webSocketStatus(String status) {
         def currentTime = now()
         def connectionDuration = connectTime ? Math.round((currentTime - connectTime) / 1000) : "unknown"
         def secsSinceLastMsg = lastMsgTime ? Math.round((currentTime - lastMsgTime) / 1000) : "unknown"
-        logWarn "WebSocket closing - connection was open for ${connectionDuration}s, last message ${secsSinceLastMsg}s ago"
+        logDebug "WebSocket closing - connection was open for ${connectionDuration}s, last message ${secsSinceLastMsg}s ago"
         if (!state.connectionAcked && !state.intentionalDisconnect) {
             logWarn "Server closed the connection before acknowledging it - the Rivian session may have expired. Try logging in again in the Rivian Connect app."
         }
 
-        sendEvent(name: "websocketStatus", value: "disconnected")
         if (state.intentionalDisconnect) {
             logDebug "Intentional WebSocket close"
             state.intentionalDisconnect = false
+            state.wsConnected = false
+            state.connectionAcked = false
         } else {
+            noteWebSocketDown()
             // Only schedule reconnect if one isn't already pending
             def pendingReconnect = state.reconnectPending ?: false
             if (!pendingReconnect) {
-                logWarn "WebSocket closing unexpectedly - will reconnect"
+                logDebug "WebSocket closing unexpectedly - will reconnect"
                 scheduleReconnect()
             } else {
                 logDebug "WebSocket closing, but reconnect already pending"
@@ -436,7 +492,10 @@ def webSocketStatus(String status) {
 
     } else if (status.contains("failure")) {
         logError "WebSocket connection failure: ${status}"
-        sendEvent(name: "websocketStatus", value: "disconnected")
+        unschedule("subscriptionHealthCheck")
+        unschedule("sendWebSocketPing")
+        state.wsConnecting = false
+        noteWebSocketDown()
         scheduleReconnect()
 
     } else {
@@ -448,15 +507,15 @@ def sendWebSocketInit() {
     logDebug "Sending WebSocket connection_init"
 
     def tokens = parent?.getTokens()
-    def deviceCid = UUID.randomUUID().toString()
+    def deviceCid = "m-ios-" + UUID.randomUUID().toString()
 
     def initMsg = JsonOutput.toJson([
         type: "connection_init",
         payload: [
             "dc-cid": deviceCid,
             "u-sess": tokens?.userSessionToken ?: "",
-            "client-name": "com.rivian.android.consumer",
-            "client-version": "2.6.1-2065"
+            "client-name": "com.rivian.ios.consumer-apollo-ios",
+            "client-version": "1.13.0-1494"
         ]
     ])
 
@@ -470,12 +529,14 @@ def sendWebSocketInit() {
     }
 }
 
+// Subscribe with a fresh ID. Used after connection_ack and if the server
+// completes our subscription. We deliberately do NOT complete the old
+// subscription or resubscribe on a timer: the Home Assistant client holds
+// one subscription open and only resubscribes (same ID) after 60s of
+// silence.
 def sendVehicleSubscription() {
-    // Check if still connected
-    def wsStatus = device.currentValue("websocketStatus")
-    if (wsStatus != "connected") {
+    if (!state.wsConnected) {
         logDebug "Not sending subscription - WebSocket not connected"
-        unschedule("sendVehicleSubscription")
         return
     }
 
@@ -485,21 +546,6 @@ def sendVehicleSubscription() {
         return
     }
 
-    // Complete old subscription first if exists (graphql-transport-ws requires unique IDs)
-    if (state.subscriptionId) {
-        try {
-            def completeMsg = JsonOutput.toJson([
-                id: state.subscriptionId,
-                type: "complete"
-            ])
-            interfaces.webSocket.sendMessage(completeMsg)
-            logDebug "Completed old subscription ${state.subscriptionId}"
-        } catch (e) {
-            logDebug "Failed to complete old subscription: ${e.message}"
-        }
-    }
-
-    // Generate new subscription ID
     state.subscriptionId = UUID.randomUUID().toString()
     logDebug "Sending subscription for vehicle ${vehicleId} with ID ${state.subscriptionId}"
 
@@ -521,6 +567,53 @@ def sendVehicleSubscription() {
         logDebug "Subscription message sent"
     } catch (e) {
         logError "Failed to send subscription: ${e.message}"
+    }
+}
+
+// GraphQL keepalive ping every 30s while connected. Without any client
+// traffic the server closes the socket after roughly 90s of silence
+// (observed 64-110s, asleep vehicle, v1.2.0 first deploy). The old driver
+// masked this by resubscribing every minute, then hit a ~180s cap anyway.
+def sendWebSocketPing() {
+    if (!state.wsConnected || !state.connectionAcked) return
+    try {
+        interfaces.webSocket.sendMessage(JsonOutput.toJson([type: "ping"]))
+        logDebug "Sent GraphQL ping"
+    } catch (e) {
+        logDebug "Failed to send ping: ${e.message}"
+    }
+    runIn(30, "sendWebSocketPing")
+}
+
+// Scheduled 55s after the last received message (see parse). If the server
+// has gone quiet despite pings, resubscribe with the SAME subscription ID,
+// matching the Home Assistant client's receive-timeout behavior.
+def subscriptionHealthCheck() {
+    if (settings.enableWebSocket == false) return
+    if (!state.wsConnected || !state.connectionAcked) return
+    def silenceMs = now() - (state.lastWsMessage ?: 0)
+    if (silenceMs < RESUBSCRIBE_AFTER_SILENCE_MS) return
+
+    def vehicleId = device.getDataValue("vehicleId")
+    if (!vehicleId) return
+    if (!state.subscriptionId) {
+        sendVehicleSubscription()
+        return
+    }
+    logInfo "No WebSocket messages for ${Math.round(silenceMs / 1000)}s - resubscribing (same ID)"
+    def subscribeMsg = JsonOutput.toJson([
+        id: state.subscriptionId,
+        type: "subscribe",
+        payload: [
+            operationName: "vehicleState",
+            variables: [vehicleID: vehicleId],
+            query: buildVehicleStateSubscription()
+        ]
+    ])
+    try {
+        interfaces.webSocket.sendMessage(subscribeMsg)
+    } catch (e) {
+        logError "Failed to resubscribe: ${e.message}"
     }
 }
 
@@ -651,15 +744,16 @@ def scheduleReconnect() {
     state.reconnectDelay = Math.min((state.reconnectDelay ?: 1) * 2, RECONNECT_DELAY_MAX)
     state.reconnectPending = true
 
-    logInfo "Scheduling WebSocket reconnect in ${state.reconnectDelay} seconds"
+    logDebug "Scheduling WebSocket reconnect in ${state.reconnectDelay} seconds"
     runIn(state.reconnectDelay, "connectWebSocket")
 }
 
 def watchdog() {
     logTrace "Running watchdog check"
 
-    def wsStatus = device.currentValue("websocketStatus")
-    def lastDataMs = device.currentValue("lastDataReceivedAt") ?: 0
+    // Internal state, not the attribute (which lags by the grace period and
+    // whose timestamp twin is throttled to 5 minutes).
+    def lastDataMs = state.lastDataMs ?: (device.currentValue("lastDataReceivedAt") ?: 0)
     def currentTime = now()
 
     // Update minutesSinceLastData attribute for Rule Machine monitoring
@@ -672,31 +766,30 @@ def watchdog() {
 
     // NOTE: We do NOT reconnect based on stale data!
     // The vehicle may be asleep for hours/days - this is normal.
-    // We trust the WebSocket ping/pong (pingInterval: 120) to detect dead connections.
-    // Hubitat will call webSocketStatus("failure") if the connection dies.
 
-    // Dead connection detection: we resubscribe every minute and the server sends
-    // keep-alives, so a "connected" socket with no messages at all is not really connected.
-    // This is independent of vehicle data, which can legitimately be stale while asleep.
-    if (settings.enableWebSocket != false && (wsStatus == "connected" || wsStatus == "connecting")) {
+    // Dead connection detection: the server sends keep-alives, so a socket
+    // with no messages at all is not really connected. This is independent
+    // of vehicle data, which can legitimately be stale while asleep.
+    if (settings.enableWebSocket != false && (state.wsConnected || state.wsConnecting)) {
         def lastActivity = Math.max(state.lastWsMessage ?: 0, state.lastConnectAttempt ?: 0)
         def minutesSinceMsg = Math.round((currentTime - lastActivity) / 60000)
         if (minutesSinceMsg >= STALE_CONNECTION_MINUTES) {
-            logWarn "WebSocket ${wsStatus} but no messages for ${minutesSinceMsg} minutes - forcing reconnect"
+            logWarn "WebSocket open but no messages for ${minutesSinceMsg} minutes - forcing reconnect"
             try {
                 interfaces.webSocket.close()
             } catch (e) {
                 logDebug "Error closing stale WebSocket: ${e.message}"
             }
-            sendEvent(name: "websocketStatus", value: "disconnected")
+            state.wsConnecting = false
+            noteWebSocketDown()
             scheduleReconnect()
             return
         }
     }
 
-    // Backup reconnection: if status is disconnected but no reconnect is pending
+    // Backup reconnection: if the socket is down but no reconnect is pending
     // This handles edge cases where scheduleReconnect didn't fire
-    if (settings.enableWebSocket != false && wsStatus == "disconnected") {
+    if (settings.enableWebSocket != false && !state.wsConnected && !state.wsConnecting && !state.reconnectPending) {
         def lastConnect = state.lastWebSocketConnect ?: 0
         // Only attempt if it's been a while since last attempt (respect backoff)
         def minWait = Math.min(state.reconnectDelay ?: 60, 300) * 1000 // At least reconnectDelay, max 5 min
@@ -714,6 +807,9 @@ def parse(String message) {
 
     // Track last message time for disconnect diagnostics
     state.lastWsMessage = now()
+    if (state.connectionAcked) {
+        runIn(55, "subscriptionHealthCheck")
+    }
 
     try {
         def json = new JsonSlurper().parseText(message)
@@ -723,12 +819,11 @@ def parse(String message) {
                 logDebug "WebSocket connection acknowledged - sending subscription"
                 state.connectionAcked = true
                 state.reconnectDelay = 1
-                // Send initial subscription
+                // Send initial subscription, then only resubscribe after
+                // silence (see subscriptionHealthCheck).
                 sendVehicleSubscription()
-                // Schedule periodic resubscription to keep connection alive
-                // Rivian server closes idle connections after ~180s
-                // Resubscribing every 60s prevents this (matches Home Assistant behavior)
-                runEvery1Minute("sendVehicleSubscription")
+                runIn(30, "sendWebSocketPing")
+                runIn(55, "subscriptionHealthCheck")
                 break
 
             case "next":
@@ -744,8 +839,15 @@ def parse(String message) {
                 break
 
             case "complete":
-                logWarn "Subscription completed unexpectedly"
-                scheduleReconnect()
+                // Server ended a subscription. If it's the current one,
+                // resubscribe on the same socket instead of tearing the
+                // whole connection down. Stale IDs are ignored.
+                if (json.id && json.id == state.subscriptionId) {
+                    logWarn "Server completed the current subscription - resubscribing on the same socket"
+                    sendVehicleSubscription()
+                } else {
+                    logDebug "Ignoring complete for non-current subscription ${json.id}"
+                }
                 break
 
             case "ping":
@@ -778,10 +880,15 @@ def processVehicleData(Map data) {
     logDebug "Fields with data: ${fieldsWithData}"
 
     def nowMs = now()
-    def nowFormatted = new Date().format("yyyy-MM-dd HH:mm:ss")
-    sendEvent(name: "lastUpdate", value: nowFormatted)
-    sendEvent(name: "lastDataReceivedAt", value: nowMs)
-    sendEvent(name: "minutesSinceLastData", value: 0)
+    state.lastDataMs = nowMs
+    // Throttled: these timestamps change on every message and were ~71% of
+    // all events from this device. Internal state above stays exact.
+    if (nowMs - (state.lastTimestampEventMs ?: 0) >= TIMESTAMP_EVENT_THROTTLE_MS) {
+        state.lastTimestampEventMs = nowMs
+        sendEvent(name: "lastUpdate", value: new Date().format("yyyy-MM-dd HH:mm:ss"))
+        sendEvent(name: "lastDataReceivedAt", value: nowMs)
+        sendEvent(name: "minutesSinceLastData", value: 0)
+    }
 
     // Battery
     if (data.batteryLevel?.value != null) {
@@ -797,7 +904,9 @@ def processVehicleData(Map data) {
     }
 
     if (data.batteryCapacity?.value != null) {
-        sendEvent(name: "batteryCapacity", value: data.batteryCapacity.value, unit: "kWh")
+        // Round to 0.1 kWh; raw values jitter in 0.005 kWh steps.
+        def capacity = Math.round(data.batteryCapacity.value * 10) / 10
+        sendEvent(name: "batteryCapacity", value: capacity, unit: "kWh")
     }
 
     if (data.batteryLimit?.value != null) {
@@ -845,6 +954,7 @@ def processVehicleData(Map data) {
 
     if (data.gnssSpeed?.value != null) {
         def speed = convertSpeed(data.gnssSpeed.value)
+        state.lastSpeed = speed
         sendEvent(name: "speed", value: speed, unit: getSpeedUnit())
     }
 
@@ -878,16 +988,31 @@ def processVehicleData(Map data) {
         sendEvent(name: "defrostStatus", value: data.defrostDefogStatus.value == "Off" ? "off" : "on")
     }
 
-    // Location
+    // Location. Presence uses every raw fix; lat/long events (full
+    // precision, unrounded) only emit after moving LOCATION_EMIT_THRESHOLD
+    // from the last emitted position, or after 5 minutes if it changed at
+    // all, so the parked position still settles to the precise fix.
     if (data.gnssLocation) {
         def loc = data.gnssLocation
         logDebug "Processing gnssLocation: lat=${loc.latitude}, lon=${loc.longitude}"
-        if (loc.latitude != null) sendEvent(name: "latitude", value: loc.latitude)
-        if (loc.longitude != null) sendEvent(name: "longitude", value: loc.longitude)
-        if (loc.timeStamp) sendEvent(name: "lastLocationUpdate", value: loc.timeStamp)
-
         if (loc.latitude != null && loc.longitude != null) {
             updatePresence(loc.latitude, loc.longitude)
+            def lastLat = state.lastEmittedLatitude
+            def lastLon = state.lastEmittedLongitude
+            def movedMeters = (lastLat == null || lastLon == null) ? null :
+                calculateDistance(loc.latitude, loc.longitude, lastLat, lastLon)
+            if (movedMeters == null || movedMeters >= LOCATION_EMIT_THRESHOLD_METERS ||
+                    (movedMeters > 0 && nowMs - (state.lastLocationEmitMs ?: 0) >= TIMESTAMP_EVENT_THROTTLE_MS)) {
+                sendEvent(name: "latitude", value: loc.latitude)
+                sendEvent(name: "longitude", value: loc.longitude)
+                state.lastEmittedLatitude = loc.latitude as Double
+                state.lastEmittedLongitude = loc.longitude as Double
+                state.lastLocationEmitMs = nowMs
+            }
+        }
+        if (loc.timeStamp && nowMs - (state.lastLocationEventMs ?: 0) >= TIMESTAMP_EVENT_THROTTLE_MS) {
+            state.lastLocationEventMs = nowMs
+            sendEvent(name: "lastLocationUpdate", value: loc.timeStamp)
         }
     } else {
         logDebug "No gnssLocation in data"
@@ -898,8 +1023,9 @@ def processVehicleData(Map data) {
         sendEvent(name: "altitude", value: alt, unit: getDistanceUnit())
     }
 
-    if (data.gnssBearing?.value != null) {
-        sendEvent(name: "bearing", value: data.gnssBearing.value, unit: "°")
+    if (data.gnssBearing?.value != null && (state.lastSpeed == null || state.lastSpeed > 0)) {
+        // Whole degrees, and only while moving; parked bearing is GPS noise.
+        sendEvent(name: "bearing", value: Math.round(data.gnssBearing.value), unit: "°")
     }
 
     // Doors - Locked
