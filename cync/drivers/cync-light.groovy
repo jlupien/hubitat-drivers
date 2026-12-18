@@ -71,7 +71,7 @@
 
 import groovy.transform.Field
 
-@Field static final String VERSION = "1.2.1"
+@Field static final String VERSION = "1.2.2"
 // Kelvin endpoints for the Cync 1-100 color-temp scale.
 @Field static final Integer KELVIN_COOL = 7000  // Cync 100, most blue
 @Field static final Integer KELVIN_WARM = 2000  // Cync 1, most orange
@@ -197,7 +197,12 @@ def applyState(Map s) {
     if (s.online != null) {
         sendEvent(name: "online", value: s.online ? "online" : "offline")
     }
-    sendEvent(name: "lastUpdate", value: new Date().format("yyyy-MM-dd HH:mm:ss"))
+    // Throttled: parent pushes state every ~30s, which made lastUpdate
+    // ~2,900 events/day of pure bookkeeping (2026-12-18 event-log audit).
+    if (now() - (state.lastUpdateEventMs ?: 0) >= 5 * 60 * 1000) {
+        state.lastUpdateEventMs = now()
+        sendEvent(name: "lastUpdate", value: new Date().format("yyyy-MM-dd HH:mm:ss"))
+    }
     debugLog("applyState: ${s}")
 }
 

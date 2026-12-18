@@ -23,7 +23,7 @@ import groovy.json.JsonOutput
 import groovy.transform.Field
 import hubitat.helper.HexUtils
 
-@Field static final String VERSION = "1.3.1"
+@Field static final String VERSION = "1.3.2"
 
 // MQTT Protocol Constants
 @Field static final int MQTT_CONNECT = 0x10
@@ -152,6 +152,7 @@ def updated() {
 def initialize() {
     logInfo "Hatch Rest+ initializing"
     unschedule()
+    state.mqttConnected = false
 
     // Schedule polling
     switch(settings.pollInterval) {
@@ -210,7 +211,7 @@ def poll() {
     }
 
     // Check if MQTT is connected
-    if (device.currentValue("mqttStatus") == "connected") {
+    if (state.mqttConnected) {
         // Check connection age - presigned URL expires after 300s
         def connectedAt = state.mqttConnectedAt ?: 0
         def ageSeconds = (now() - connectedAt) / 1000
@@ -232,7 +233,7 @@ def refresh() {
     logInfo "Refreshing device state"
 
     // If MQTT connected, request shadow
-    if (device.currentValue("mqttStatus") == "connected") {
+    if (state.mqttConnected) {
         requestShadow()
     } else {
         // Connect MQTT (which will request shadow after connection)
@@ -261,7 +262,12 @@ def processDeviceState(shadow) {
     } else {
         sendEvent(name: "connectionStatus", value: "online")
     }
-    sendEvent(name: "lastUpdate", value: new Date().format("yyyy-MM-dd HH:mm:ss"))
+    // Throttled: shadow updates arrive ~1/min, which made lastUpdate
+    // ~1,165 bookkeeping events/day/device (2026-12-18 event-log audit).
+    if (now() - (state.lastUpdateEventMs ?: 0) >= 5 * 60 * 1000) {
+        state.lastUpdateEventMs = now()
+        sendEvent(name: "lastUpdate", value: new Date().format("yyyy-MM-dd HH:mm:ss"))
+    }
 
     // Device info (firmware, battery)
     if (reported.deviceInfo) {
@@ -579,7 +585,7 @@ def updateShadow(Map desiredState) {
     }
 
     // Check if MQTT is connected
-    if (device.currentValue("mqttStatus") == "connected") {
+    if (state.mqttConnected) {
         // Use MQTT to send shadow update
         def topic = "\$aws/things/${thingName}/shadow/update"
         def payload = JsonOutput.toJson([state: [desired: desiredState]])
@@ -731,15 +737,31 @@ def logError(msg) {
 
 // ==================== WebSocket/MQTT Implementation ====================
 
+// The presigned URL expires after 300s, so MQTT reconnects every ~5
+// minutes by design. Don't flap mqttStatus/connectionStatus for that:
+// only report disconnected/offline if still down after 60s. Internal
+// state.mqttConnected guards connection logic.
+def noteMqttDown() {
+    state.mqttConnected = false
+    runIn(60, "mqttGraceExpired")
+}
+
+def mqttGraceExpired() {
+    if (!state.mqttConnected) {
+        logWarn "MQTT down for over 60s - reporting disconnected"
+        sendEvent(name: "mqttStatus", value: "disconnected")
+        sendEvent(name: "connectionStatus", value: "offline")
+    }
+}
+
 def connectMqtt() {
     logInfo "Connecting to AWS IoT via MQTT over WebSocket"
-    sendEvent(name: "mqttStatus", value: "connecting")
 
     // Get presigned URL from parent app
     def wsUrl = parent.generatePresignedMqttUrl()
     if (!wsUrl) {
         logError "Failed to generate presigned MQTT URL"
-        sendEvent(name: "mqttStatus", value: "disconnected")
+        noteMqttDown()
         return false
     }
 
@@ -756,7 +778,7 @@ def connectMqtt() {
         return true
     } catch (e) {
         logError "WebSocket connect error: ${e.message}"
-        sendEvent(name: "mqttStatus", value: "disconnected")
+        noteMqttDown()
         return false
     }
 }
@@ -781,7 +803,10 @@ def disconnectMqtt() {
         logDebug "Error closing WebSocket: ${e.message}"
     }
 
+    state.mqttConnected = false
+    unschedule("mqttGraceExpired")
     sendEvent(name: "mqttStatus", value: "disconnected")
+    sendEvent(name: "connectionStatus", value: "offline")
 }
 
 def reconnectMqtt() {
@@ -792,14 +817,14 @@ def reconnectMqtt() {
     } catch (e) {
         logDebug "Error closing WebSocket during reconnect: ${e.message}"
     }
-    sendEvent(name: "mqttStatus", value: "disconnected")
+    noteMqttDown()
 
     // Small delay to allow WebSocket to close cleanly, then reconnect
     runIn(1, "connectMqtt")
 }
 
 def mqttPing() {
-    if (device.currentValue("mqttStatus") != "connected") {
+    if (!state.mqttConnected) {
         logDebug "MQTT not connected, skipping ping"
         unschedule("mqttPing")
         return
@@ -830,13 +855,11 @@ def webSocketStatus(String status) {
     } else if (status.startsWith("status: closing") || status.startsWith("status: closed")) {
         logInfo "WebSocket closed"
         unschedule("mqttPing")
-        sendEvent(name: "mqttStatus", value: "disconnected")
-        sendEvent(name: "connectionStatus", value: "offline")
+        noteMqttDown()
     } else if (status.startsWith("failure:")) {
         logError "WebSocket failure: ${status}"
         unschedule("mqttPing")
-        sendEvent(name: "mqttStatus", value: "disconnected")
-        sendEvent(name: "connectionStatus", value: "offline")
+        noteMqttDown()
     }
 }
 
@@ -940,6 +963,8 @@ def handleConnack(byte[] bytes) {
         def returnCode = bytes[3] & 0xFF
         if (returnCode == 0) {
             logInfo "MQTT connected successfully"
+            state.mqttConnected = true
+            unschedule("mqttGraceExpired")
             sendEvent(name: "mqttStatus", value: "connected")
             sendEvent(name: "connectionStatus", value: "online")
 
@@ -955,7 +980,7 @@ def handleConnack(byte[] bytes) {
             subscribeToShadow()
         } else {
             logError "MQTT connection refused, code: ${returnCode}"
-            sendEvent(name: "mqttStatus", value: "disconnected")
+            noteMqttDown()
         }
     }
 }

@@ -111,7 +111,7 @@ import groovy.json.JsonSlurper
 import groovy.transform.Field
 import java.security.MessageDigest
 
-@Field static final String VERSION = "1.1.2"
+@Field static final String VERSION = "1.1.3"
 @Field static final String BASE_URL = "https://app-prod.kumocloud.com"
 @Field static final String SOCKET_BASE = "https://socket-prod.kumocloud.com"
 @Field static final String LEGACY_API_BASE = "https://geo-c.kumocloud.com"
@@ -348,7 +348,12 @@ private def discoverAndPoll() {
     refreshLocalKeyStatus()
 
     sendEvent(name: "connectionStatus", value: "online")
-    sendEvent(name: "lastPoll", value: new Date().format("yyyy-MM-dd HH:mm:ss"))
+    // Throttled to 30 min: poll runs every 5 min, which made lastPoll
+    // 288 bookkeeping events/day (2026-12-18 event-log audit).
+    if (now() - (state.lastPollEventMs ?: 0) >= 30 * 60 * 1000) {
+        state.lastPollEventMs = now()
+        sendEvent(name: "lastPoll", value: new Date().format("yyyy-MM-dd HH:mm:ss"))
+    }
 }
 
 // ========== Child devices ==========
